@@ -1,0 +1,9 @@
+Package {
+    name: "ntp"
+    version: "0.1.0"
+    entry: "ntp.main"
+    deps: [
+        Dep { name: "banner", source: .Path { path: "../blood-banner" } }
+        Dep { name: "versioning", source: .Path { path: "../blood-versioning" } }
+    ]
+}

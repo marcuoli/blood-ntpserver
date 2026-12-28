@@ -1,0 +1,20 @@
+namespace ntp
+
+priv fn startup(info: versioning.Info, args: Vec<str>, lang: str, plain: bool) -> Option<str> {
+    let .Some(text) = banner.catalog(lang) else { return .None }
+    let b = banner.Build { date: info.build_time.clone(), number: info.number, commit: info.commit.clone(), compiler: "0.0.25" }
+    let c = banner.Config { name: "blood-ntpserver", description: "NTP server", author: "Marcus Oliveira",
+        version: info.version.clone(), command: "blood-ntpserver", details: .Some(b), no_color: plain }
+    banner.render(c,text,args,[])
+}
+
+test "server preserves full version and abbreviates the commit for display only" {
+    let info = versioning.Info { version: "1.2.3+20261201.8", commit: "0123456789abcdef0123456789abcdef01234567" }
+    let .Some(line) = startup(info,["--password","secret"],"en",true) else { assert false; return }
+    assert line.contains("1.2.3+20261201.8 build: unversioned")
+    assert line.contains("Commit: 0123456789ab | Blood: 0.0.25")
+    assert !line.contains("secret")
+    assert line.contains("This software is distributed under the Oracle Universal Permissive License")
+    let .Some(es) = startup(info,[],"es",true) else { assert false; return }
+    assert es.contains("Este software se distribuye bajo la Licencia Universal Permisiva")
+}

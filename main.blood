@@ -1,0 +1,170 @@
+namespace ntp
+
+priv fn valid(q: [u8]) -> bool {
+    q.len() == 48 && ((q[0] & 63) == 27 || (q[0] & 63) == 35)
+}
+
+// NTP seconds wrap at the 2036 era boundary. Scale nanoseconds before division.
+priv fn stamp(mut p: [u8], at: u64, ns: i64) {
+    let sec = (ns / 1000000000 + 2208988800) % 4294967296
+    let frac = (ns % 1000000000) * 4294967296 / 1000000000
+    for i in 0u64..4u64 {
+        p[at+3-i] = ((sec >> (i.to_i64()*8)) & 255).to_u8()
+        p[at+7-i] = ((frac >> (i.to_i64()*8)) & 255).to_u8()
+    }
+}
+
+priv fn reply(q: [u8], received: i64, sent: i64) -> [u8; 48] {
+    let p: [u8; 48] = [0; 48]
+    // LI=3 and stratum 16 until a clock source can prove synchronization.
+    p[0] = 196 | (q[0] & 56)
+    p[1] = 16
+    p[2] = q[2]
+    p[3] = 246
+    for i in 0u64..8u64 {
+        p[24+i] = q[40+i]
+    }
+    stamp(mut p, 32, received)
+    stamp(mut p, 40, sent)
+    p
+}
+
+priv fn receive(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<std.sys.DatagramInfo> needs { std.sys.Net } fails { std.sys.IoError } {
+    buf.clear()
+    try { .Some(std.sys.Net.recv_from(fd, mut buf, 65535)?) } catch {
+        e => { if e.kind != .WouldBlock { fail e }; .None }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(info) = versioning.resolve(identity(),versioning.Info {}) else {
+        std.sys.Stdio.write_err_bytes("Invalid build identity\n")?
+        return 2
+    }
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(move arg) }
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out(info.version)?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    let lang = match std.sys.Env.var("NTP_LANGUAGE") { .Some(l) => l.clone(), .None => "en" }
+    let plain = std.sys.Env.var("NO_COLOR") is .Some(_) || args.contains("--no-color")
+    let .Some(output) = startup(info,args,lang,plain) else {
+        std.sys.Stdio.write_err_bytes("Invalid banner configuration or NTP_LANGUAGE\n")?
+        return 2
+    }
+    std.sys.Stdio.write_out(output)?
+    if args.contains("--help") {
+        std.sys.Stdio.write_out("Usage: blood-ntpserver [--version | --help] [--no-color]\n")?
+        std.sys.Stdio.write_out(banner.completion())?
+        return 0
+    }
+    let upstream = std.sys.SocketAddr.localhost(0)
+    let ip: [u8; 4] = [0; 4]
+    if std.sys.Env.var("NTP_UPSTREAM") is .Some(raw) {
+        upstream = std.sys.SocketAddr.parse(raw) ?? std.sys.SocketAddr.localhost(0)
+        let .V4 { ip: address, port } = upstream else {
+            std.sys.Stdio.write_err_bytes("NTP_UPSTREAM requires IPv4\n")?
+            return 2
+        }
+        ip = address.octets()
+        if port == 0 || ip[0] == 0 || ip[0] >= 224 || upstream == std.sys.SocketAddr.localhost(8123) {
+            std.sys.Stdio.write_err_bytes("Expected NTP_UPSTREAM=IPv4:port (unicast, not self)\n")?
+            return 2
+        }
+    }
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close(move fd)?
+    std.sys.Net.bind(fd, std.sys.SocketAddr.localhost(8123))?
+    // Keep the outbound ephemeral port separate from the loopback listener.
+    let client = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close(move client)?
+    let enabled = upstream.port() != 0
+    if enabled {
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.set_nonblocking(fd, true)?
+    }
+    let sample: Option<Sample> = .None
+    let request: [u8; 48] = [0; 48]
+    request[0] = 35
+    request[2] = 4
+    let start: u64 = 0
+    let t1: i64 = 0
+    let pending = false
+    let next: u64 = 0
+    let q = std.bytes.Bytes.new()
+    while true {
+        if enabled {
+            let now = std.sys.Clock.now()
+            if now >= next {
+                start = now
+                next = now + 16000000000
+                t1 = std.sys.Clock.wall().ns
+                stamp(mut request, 40, t1)
+                // A send failure leaves the last sample to expire normally.
+                pending = (std.sys.Net.send_to(client, upstream, request) ?? 0) == 48
+            }
+            if pending && now - start > 2000000000 { pending = false }
+            if pending {
+                if receive(client, mut q)? is .Some(peer) {
+                    let tick = std.sys.Clock.now()
+                    if peer.addr == upstream {
+                        if measure(q, request, t1, tick-start, tick) is .Some(s) {
+                            sample = .Some(s)
+                            pending = false
+                        }
+                    }
+                }
+            }
+        }
+        if receive(fd, mut q)? is .Some(peer) {
+            let tick = std.sys.Clock.now()
+            let wall = std.sys.Clock.wall().ns
+            if valid(q) {
+                let p = serve(q, sample, ip, tick, wall, (std.sys.Clock.now()-tick).to_i64())
+                let _ = std.sys.Net.send_to(fd, peer.addr, p)?
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.Duration { ns: 2000000 })
+        }
+    }
+    0
+}
+
+test "Unix epoch and half second" {
+    let q: [u8; 48] = [0; 48]
+    q[0] = 35
+    assert valid(q)
+    let p = reply(q, 0, 500000000)
+    assert p[0] == 228
+    assert p[32] == 131 && p[35] == 128 && p[44] == 128
+}
+
+test "reject malformed and unsupported requests" {
+    assert !valid(b"")
+    let q: [u8; 49] = [0; 49]
+    q[0] = 35
+    assert !valid(q)
+    assert !valid(q[..47])
+    q[0] = 36
+    assert !valid(q[..48])
+    q[0] = 19
+    assert !valid(q[..48])
+}
+
+test "v3 origin and era rollover" {
+    let q: [u8; 48] = [0; 48]
+    q[0] = 219
+    for i in 0u64..8u64 {
+        q[40+i] = (i+1).to_u8()
+    }
+    assert valid(q)
+    let p = reply(q, 2085978495999999999, 2085978496000000000)
+    assert p[0] == 220 && p[1] == 16
+    for i in 0u64..8u64 {
+        assert p[24+i] == q[40+i]
+        assert p[40+i] == 0
+    }
+    assert p[32] == 255 && p[35] == 255 && p[39] == 251
+}
