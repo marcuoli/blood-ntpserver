@@ -1,0 +1,6 @@
+namespace ntp
+
+// Source builds do not claim a release or consume a counter reservation.
+priv fn identity() -> versioning.Info {
+    versioning.Info {}
+}

@@ -1,0 +1,112 @@
+namespace ntp
+
+@derive(Copy)
+struct Sample {
+    tick: u64,
+    utc: i64,
+    leap: u8,
+    level: u8,
+    delay: i64,
+    dispersion: i64,
+}
+
+priv fn word(p: [u8], at: u64) -> i64 {
+    let v: i64 = 0
+    for i in 0u64..4u64 {
+        v = v * 256 + p[at+i].to_i64()
+    }
+    v
+}
+
+// Resolve the wire era nearest the local clock before converting to ns.
+priv fn decode(p: [u8], at: u64, local: i64) -> i64 {
+    let sec = word(p, at) - 2208988800
+    let gap = local / 1000000000 - sec
+    if gap > 2147483647 { sec = sec + 4294967296 }
+    if gap < -2147483648 { sec = sec - 4294967296 }
+    sec * 1000000000 + word(p, at+4) * 1000000000 / 4294967296
+}
+
+priv fn measure(p: [u8], request: [u8], t1: i64, elapsed: u64, tick: u64) -> Option<Sample> {
+    if p.len() != 48 || (p[0] & 63) != 36 || p[0] >= 192 || p[1] == 0 || p[1] >= 15 || elapsed > 2000000000 {
+        return .None
+    }
+    for i in 0u64..8u64 {
+        if p[24+i] != request[40+i] { return .None }
+    }
+    if word(p,32) + word(p,36) == 0 || word(p,40) + word(p,44) == 0 { return .None }
+    let t2 = decode(p, 32, t1)
+    let t3 = decode(p, 40, t1)
+    let t4 = t1 + elapsed.to_i64()
+    if t3 < t2 || t3 - t2 > elapsed.to_i64() { return .None }
+    let offset = ((t2 - t1) + (t3 - t4)) / 2
+    if offset < -5000000000 || offset > 5000000000 { return .None }
+    // Bound root distance and carry upstream uncertainty into the served clock.
+    let delay = word(p,4) + (elapsed.to_i64() - (t3-t2)) * 65536 / 1000000000
+    let dispersion = word(p,8) + 256
+    if delay / 2 + dispersion > 98304 { return .None }
+    .Some(Sample { tick, utc: t4 + offset, leap: p[0] & 192, level: p[1]+1, delay, dispersion })
+}
+
+priv fn serve(q: [u8], sample: Option<Sample>, ip: [u8; 4], tick: u64, wall: i64, processing: i64) -> [u8; 48] {
+    if sample is .Some(s) {
+        let age = tick - s.tick
+        if age < 32000000000 {
+            // Advance from the monotonic anchor even if host UTC steps.
+            let now = s.utc + age.to_i64()
+            let p = reply(q, now, now + processing)
+            p[0] = (p[0] & 63) | s.leap
+            p[1] = s.level
+            let dispersion = s.dispersion + age.to_i64() / 1000000000
+            for i in 0u64..4u64 {
+                p[7-i] = ((s.delay >> (i.to_i64()*8)) & 255).to_u8()
+                p[11-i] = ((dispersion >> (i.to_i64()*8)) & 255).to_u8()
+                p[12+i] = ip[i]
+            }
+            stamp(mut p,16,s.utc)
+            return p
+        }
+    }
+    reply(q, wall, wall + processing)
+}
+
+test "four timestamps across 2036 and monotonic expiry" {
+    let r: [u8; 48] = [0; 48]
+    let t = 2085978495500000000i64
+    stamp(mut r,40,t)
+    let p = reply(r,t+625000000,t+750000000)
+    p[0] = 100
+    p[1] = 2
+    let s = measure(p,r,t,375000000,100)
+    assert s is .Some(_)
+    let ip: [u8; 4] = [127,0,0,1]
+    let answer = serve(r,s,ip,100,0,0)
+    assert answer[1] == 3 && answer[0] == 68
+    assert decode(answer,40,t) == t+875000000
+    assert word(answer,4) == 16384
+    assert serve(r,s,ip,32000000100,0,0)[1] == 16
+}
+
+test "reject unsafe upstream samples" {
+    let r: [u8; 48] = [0; 48]
+    let t = 1800000000000000000i64
+    stamp(mut r,40,t)
+    let p = reply(r,t,t)
+    p[0] = 36
+    p[1] = 2
+    assert measure(p,r,t,2000000001,1) is .None
+    p[1] = 0
+    assert measure(p,r,t,0,1) is .None
+    p[1] = 15
+    assert measure(p,r,t,0,1) is .None
+    p[1] = 1
+    p[0] = 228
+    assert measure(p,r,t,0,1) is .None
+    p[0] = 36
+    p[8] = 1
+    assert measure(p,r,t,0,1) is .None
+    p[8] = 0
+    stamp(mut p,32,t+6000000000)
+    stamp(mut p,40,t+6000000000)
+    assert measure(p,r,t,0,1) is .None
+}
