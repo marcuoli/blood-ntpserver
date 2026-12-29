@@ -253,7 +253,7 @@ test "listener remains on loopback" {
     assert valid_listener(std.sys.SocketAddr.localhost(8123))
     assert !valid_listener(std.sys.SocketAddr.localhost(0))
     for raw in ["0.0.0.0:8123","192.0.2.1:8123"] {
-        let .Some(address) = std.sys.SocketAddr.parse(raw) else { assert false; return }
+        let address = std.sys.SocketAddr.parse(raw)?
         assert !valid_listener(address)
     }
 }
