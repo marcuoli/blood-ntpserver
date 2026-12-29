@@ -1,0 +1,76 @@
+namespace ntp
+
+@derive(cli.Command)
+struct Options {
+    /// Read settings from this TOML file.
+    config: Option<str>,
+    /// Loopback UDP endpoint (127.0.0.1:port).
+    listen: Option<str>,
+    /// Explicit local-clock stratum (1-16), incompatible with upstream.
+    stratum: Option<str>,
+    /// Requests per second per IPv4 address, zero disables limiting.
+    rate: Option<str>,
+    /// Maximum tokens per address.
+    burst: Option<str>,
+    upstream: Option<str>,
+    language: Option<str>,
+    noColor: bool,
+}
+
+@derive(config.Config)
+struct Settings {
+    listen: str = "127.0.0.1:8123",
+    stratum: Option<u64>,
+    rate: str = "0",
+    burst: u64 = 5,
+    upstream: Option<str>,
+    language: str = "en",
+    no_color: bool = false,
+}
+
+priv fn settings(o: Options) -> Settings needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
+    let pairs: Vec<(str,str)> = []
+    if o.listen is .Some(v) { pairs.push(("listen",v.clone())) }
+    if o.stratum is .Some(v) { pairs.push(("stratum",v.clone())) }
+    if o.rate is .Some(v) { pairs.push(("rate",v.clone())) }
+    if o.burst is .Some(v) { pairs.push(("burst",v.clone())) }
+    if o.upstream is .Some(v) { pairs.push(("upstream",v.clone())) }
+    if o.language is .Some(v) { pairs.push(("language",v.clone())) }
+    appcli.load<Settings>(o.config,[("listen","NTP_LISTEN"),("stratum","NTP_STRATUM"),("rate","NTP_RATE"),("burst","NTP_BURST"),("upstream","NTP_UPSTREAM"),("language","NTP_LANGUAGE")],move pairs)?
+}
+
+// Use integer token counts in a 10^18 ns period, retaining nine fractional
+// decimal places without rounding an enabled rate down to unlimited.
+priv fn limiter(rate: f64, burst: u64) -> ratelimit.KeyedLimiter<u64> fails { ratelimit.Error } {
+    let r = ratelimit.Rate.unlimited()
+    if rate > 0.0 {
+        let units = (rate*1000000000.0 + 0.5).to_u64()
+        r = ratelimit.Rate.per_period(std.num.max(1u64,units),1000000000000000000u64)?
+    }
+    ratelimit.KeyedLimiter.new<u64>(ratelimit.KeyedConfig { rate: r, burst, max_keys: 4096 })?
+}
+
+test "limiter accounts for fractions and isolates addresses" {
+    let m = try { limiter(0.5,1)? } catch { _ => { assert false; return } }
+    assert m.allow(1,0) ?? false
+    assert !(m.allow(1,1000000000) ?? true)
+    assert m.allow(2,1000000000) ?? false
+    assert m.allow(1,2000000000) ?? false
+}
+
+test "full limiter drops new addresses and eventually reclaims idle buckets" {
+    let m = try { limiter(1.0,1)? } catch { _ => { assert false; return } }
+    for i in 0u64..4096u64 { assert m.allow(i,0) ?? false }
+    assert !(m.allow(4096,0) ?? false)
+    let _ = m.retain_recent(1000000001)
+    assert m.allow(4096,1000000001) ?? false
+}
+
+
+test "both Go option spellings decode" {
+    let o = try { appcli.parse<Options>("ntp","",["-listen=127.0.0.1:8000","--stratum","3","-rate","1.5","--burst=4"],["listen","rate","burst","stratum"])? } catch { _ => { assert false; return } }
+    assert o.listen is .Some("127.0.0.1:8000")
+    assert o.stratum is .Some("3")
+    assert o.rate is .Some("1.5")
+    assert o.burst is .Some("4")
+}

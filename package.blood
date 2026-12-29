@@ -1,9 +1,20 @@
 Package {
     name: "ntp"
     version: "0.1.0"
+    ffi: Ffi { symbols: [] }
     entry: "ntp.main"
     deps: [
-        Dep { name: "banner", source: .Path { path: "../blood-banner" } }
-        Dep { name: "versioning", source: .Path { path: "../blood-versioning" } }
+        Dep { name: "appcli", source: .Git { url: "https://github.com/marcuoli/blood-cli.git", rev: "dd1568149b1cd3e740aee80222d0958abc8dc0ec" }, caps: [.Env, .Fs] }
+        Dep { name: "progress", source: .Git { url: "https://github.com/marcuoli/blood-progress.git", rev: "dacbc2017e7c74ffd5fed44e5322d50dfab568bf" } }
+        Dep { name: "textoutput", source: .Git { url: "https://github.com/marcuoli/blood-textoutput.git", rev: "2e25b04c9418dc92d1bd505db2263d729d2898c7" }, caps: [.Env] }
+        Dep { name: "dashboard", source: .Git { url: "https://github.com/marcuoli/blood-tui.git", rev: "0d1cf780455bfc1a4ffc74260b4013d9261c8cf8" }, caps: [.Env] }
+        Dep { name: "ratelimit", source: .Blood, caps: [] }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "banner", source: .Git { url: "https://github.com/marcuoli/blood-banner.git", rev: "90d8daac7f9c13c22f14eb8b3b4e18574a033edd" } }
+        Dep { name: "versioning", source: .Git { url: "https://github.com/marcuoli/blood-versioning.git", rev: "34468da50c818dc1aa858ebdb0cbc87d360c19c4" } }
+    ]
+    grants: [
+        Grant { via: ["dashboard", "tui"], caps: [.Env], allow_ffi: true }
     ]
 }

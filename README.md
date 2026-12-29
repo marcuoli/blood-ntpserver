@@ -1,28 +1,36 @@
 # blood-ntpserver
 
 A small experimental NTPv3/v4 responder written in [Blood](https://blood-lang.org/).
-It listens on **127.0.0.1:8123**. It can follow one trusted NTPv4 peer and
-only adjusts the time it serves. It never changes the system clock.
+The server listens on **127.0.0.1:8123** by default. You can change the port,
+but the listener must stay on 127.0.0.1. It never changes the system clock.
 
-With no peer or an expired sample, the server returns host UTC with leap
-indicator 3 and stratum 16. Clients should reject that time for synchronization.
-Use only in an isolated lab. No authentication, rate adaptation, public listener,
-NTS or production clock discipline. See [clock behavior](docs/clock.md).
+By default, a missing or expired upstream sample produces leap indicator 3
+and stratum 16. Clients should reject that time for synchronization. Use only
+in an isolated lab. UDP is unauthenticated. There is no NTS support or
+production clock discipline. See [clock behavior](docs/clock.md).
+
+## Terminal dashboard and configuration
+
+Use 1 for the overview, 2 for recent clients and 3 for request statistics.
+P pauses the display while UDP continues. Q exits. Redirected output disables
+the dashboard. There is no web interface.
+
+Use --config PATH to load TOML. Explicit flags override environment variables,
+which override TOML values and defaults. For example, --listen, NTP_LISTEN
+and the listen key all accept 127.0.0.1:8124. Use --rate 2 --burst 5 to
+limit each client to two requests per second with a five-request burst.
+The default rate of zero disables limiting. Use --stratum only for local
+clock experiments, never together with an upstream. Run --help for all flags.
 
 ## Build on Linux
 
-Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
 and Clang 18. Blood is pre-alpha. Verify the compiler checksums and read
-the release notes before changing versions. From an empty directory clone
-the three repositories and create their shared workspace.
+the release notes before changing versions. Install Git and CA certificates.
 
-    git clone https://github.com/marcuoli/blood-banner.git
-    git -C blood-banner checkout --detach 75a297c5b224ae8c6d0b938e712907a2a415b1b0
-    git clone https://github.com/marcuoli/blood-versioning.git
-    git -C blood-versioning checkout --detach 467d35cfa62c977b236540a0830beb2df699ff51
     git clone https://github.com/marcuoli/blood-ntpserver.git
-    cp blood-ntpserver/workspace.blood.example workspace.blood
     cd blood-ntpserver
+    blood pkg fetch
     blood check
     blood lint
     blood test --engine vm

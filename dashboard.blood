@@ -1,0 +1,69 @@
+namespace ntp
+
+struct Counters {
+    requests: u64 = 0,
+    replies: u64 = 0,
+    drops: u64 = 0,
+    invalid: u64 = 0,
+    recent: Vec<str> = [],
+}
+
+// Only the last eight distinct addresses are retained for display.
+priv fn record(mut stats: Counters, address: [u8; 4]) {
+    let a = address[0]
+    let b = address[1]
+    let c = address[2]
+    let d = address[3]
+    let name = "$a.$b.$c.$d"
+    if stats.recent.len() > 0 && stats.recent[0] == name { return }
+    let fresh: Vec<str> = [name.clone()]
+    for prior in stats.recent {
+        if prior != name && fresh.len() < 8 { fresh.push(prior.clone()) }
+    }
+    stats.recent = move fresh
+}
+
+priv fn rows(cfg: Settings, stats: Counters, sample: Option<Sample>, now: u64, next: u64, page: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    if page == 1 {
+        lines.push("RECENT CLIENTS   newest first")
+        if stats.recent.len() == 0 { lines.push("Waiting for a datagram") }
+        for name in stats.recent { lines.push(name.clone()) }
+    } else if page == 2 {
+        lines.push("REQUEST STATISTICS")
+        lines.push("Received      ${stats.requests}")
+        lines.push("Replied       ${stats.replies}")
+        lines.push("Rate limited  ${stats.drops}")
+        lines.push("Invalid       ${stats.invalid}")
+        lines.push("Rate          ${cfg.rate}/s   (0 disables limiting)")
+    } else {
+        lines.push("Listening     ${cfg.listen}")
+        let status = "UNSYNCHRONIZED   stratum 16"
+        if cfg.stratum is .Some(level) {
+            if level < 16 { status = "LOCAL CLOCK   stratum $level" }
+        }
+        if sample is .Some(s) {
+            let age = (now-s.tick)/1000000000
+            if age < 32 {
+                status = "UPSTREAM   stratum ${s.level}   sample age ${age}s"
+            } else { status = "EXPIRED   stratum 16" }
+        }
+        lines.push("Clock         $status")
+        if cfg.upstream is .Some(server) {
+            lines.push("Upstream      ${textoutput.cell(server,32)}")
+            let remaining = if next > now { (next-now)/1000000000 } else { 0u64 }
+            lines.push("Poll cycle    ${progress.bar(16-remaining,16)}   ${remaining}s left")
+        }
+        lines.push("Requests      ${stats.requests}   Replies  ${stats.replies}")
+        lines.push("Rate limited  ${stats.drops}   Invalid  ${stats.invalid}")
+    }
+    move lines
+}
+
+test "recent clients are bounded and refresh on repeat" {
+    let stats = Counters {}
+    for i in 1u64..11u64 { record(mut stats,[127,0,0,i.to_u8()]) }
+    record(mut stats,[127,0,0,8])
+    assert stats.recent.len() == 8 && stats.recent[0] == "127.0.0.8"
+    assert rows(Settings { stratum: .None, upstream: .None },stats,.None,0,0,0)[1].contains("UNSYNCHRONIZED")
+}
