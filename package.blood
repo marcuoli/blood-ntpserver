@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "ntp.main"
     deps: [
-        Dep { name: "banner", source: .Path { path: "../blood-banner" } }
-        Dep { name: "versioning", source: .Path { path: "../blood-versioning" } }
+        Dep { name: "banner", source: .Git { url: "https://github.com/marcuoli/blood-banner.git", rev: "90d8daac7f9c13c22f14eb8b3b4e18574a033edd" } }
+        Dep { name: "versioning", source: .Git { url: "https://github.com/marcuoli/blood-versioning.git", rev: "34468da50c818dc1aa858ebdb0cbc87d360c19c4" } }
     ]
 }

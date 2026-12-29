@@ -1,0 +1,18 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "banner"
+      url: "https://github.com/marcuoli/blood-banner.git"
+      version: "0.1.0"
+      commit: "90d8daac7f9c13c22f14eb8b3b4e18574a033edd"
+      hash: "blake3:5eec3f131b3730f71dec61b563cb168728ab96bac2b6d63a5adf92da002583bd"
+    }
+    LockedDep {
+      name: "versioning"
+      url: "https://github.com/marcuoli/blood-versioning.git"
+      version: "0.1.0"
+      commit: "34468da50c818dc1aa858ebdb0cbc87d360c19c4"
+      hash: "blake3:b2a063c6d3a224f3d4855e7c2eca956b4461cf64f03cffd788db2076cabb2585"
+    }
+  ]
+}
