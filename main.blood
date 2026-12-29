@@ -36,53 +36,99 @@ priv fn receive(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<std.sys.Datag
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { run()? }
+}
+
+priv fn run() -> u8 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let .Some(info) = versioning.resolve(identity(),versioning.Info {}) else {
         std.sys.Stdio.write_err_bytes("Invalid build identity\n")?
         return 2
     }
     let args: Vec<str> = []
     while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(move arg) }
-    if args.len() == 1 && args[0] == "--version" {
-        std.sys.Stdio.write_out(info.version)?
-        std.sys.Stdio.write_out("\n")?
-        return 0
+    let options = try { appcli.parse<Options>("blood-ntpserver",info.version,args,["listen","stratum","rate","burst"])? } catch {
+        cli.Usage { code, message, kind, .. } => {
+            if code != 0 {
+                std.sys.Stdio.write_err_bytes("Invalid arguments. Use --help for usage.\n")?
+                return code
+            }
+            if kind is .Version {
+                std.sys.Stdio.write_out(info.version)?
+                std.sys.Stdio.write_out("\n")?
+                return 0
+            }
+            if kind is .Help { .. } {
+                let lang = match std.sys.Env.var("NTP_LANGUAGE") { .Some(l) => l.clone(), .None => "en" }
+                let plain = std.sys.Env.var("NO_COLOR") is .Some(_) || args.contains("--no-color")
+                let .Some(header) = startup(info,args,lang,plain) else { return 2 }
+                std.sys.Stdio.write_out(header)?
+            }
+            std.sys.Stdio.write_out(message)?
+            if kind is .Help { .. } { std.sys.Stdio.write_out(banner.completion())? }
+            return 0
+        }
     }
-    let lang = match std.sys.Env.var("NTP_LANGUAGE") { .Some(l) => l.clone(), .None => "en" }
-    let plain = std.sys.Env.var("NO_COLOR") is .Some(_) || args.contains("--no-color")
-    let .Some(output) = startup(info,args,lang,plain) else {
+    let cfg = try { settings(options)? } catch {
+        _ => {
+            std.sys.Stdio.write_err_bytes("Invalid NTP configuration or unreadable TOML file\n")?
+            return 2
+        }
+    }
+    let listener = std.sys.SocketAddr.parse(cfg.listen) ?? std.sys.SocketAddr.localhost(0)
+    let rate = std.num.parse_f64(cfg.rate) ?? -1.0
+    let burst = if cfg.burst == 0 { 5u64 } else { cfg.burst }
+    if !valid_listener(listener) || !(rate >= 0.0 && rate <= 1000000000.0) {
+        std.sys.Stdio.write_err_bytes("Expected 127.0.0.1:port and a nonnegative rate up to 1e9\n")?
+        return 2
+    }
+    if cfg.stratum is .Some(level) {
+        if level < 1 || level > 16 || cfg.upstream is .Some(_) {
+            std.sys.Stdio.write_err_bytes("Use stratum 1-16 or an upstream, never both\n")?
+            return 2
+        }
+    }
+    let plain = appcli.plain(cfg.no_color || options.noColor)
+    let .Some(output) = startup(info,args,cfg.language,plain) else {
         std.sys.Stdio.write_err_bytes("Invalid banner configuration or NTP_LANGUAGE\n")?
         return 2
     }
     std.sys.Stdio.write_out(output)?
-    if args.contains("--help") {
-        std.sys.Stdio.write_out("Usage: blood-ntpserver [--version | --help] [--no-color]\n")?
-        std.sys.Stdio.write_out(banner.completion())?
-        return 0
+    let clients = try { limiter(rate,burst)? } catch {
+        _ => {
+            std.sys.Stdio.write_err_bytes("Invalid rate or burst configuration\n")?
+            return 2
+        }
     }
+
     let upstream = std.sys.SocketAddr.localhost(0)
     let ip: [u8; 4] = [0; 4]
-    if std.sys.Env.var("NTP_UPSTREAM") is .Some(raw) {
+    if cfg.upstream is .Some(raw) {
         upstream = std.sys.SocketAddr.parse(raw) ?? std.sys.SocketAddr.localhost(0)
         let .V4 { ip: address, port } = upstream else {
             std.sys.Stdio.write_err_bytes("NTP_UPSTREAM requires IPv4\n")?
             return 2
         }
         ip = address.octets()
-        if port == 0 || ip[0] == 0 || ip[0] >= 224 || upstream == std.sys.SocketAddr.localhost(8123) {
+        if port == 0 || ip[0] == 0 || ip[0] >= 224 || upstream == listener || (port == listener.port() && ip[0] == 127) {
             std.sys.Stdio.write_err_bytes("Expected NTP_UPSTREAM=IPv4:port (unicast, not self)\n")?
             return 2
         }
     }
     let fd = std.sys.Net.socket(.V4, .Datagram)?
     defer std.sys.Net.close(move fd)?
-    std.sys.Net.bind(fd, std.sys.SocketAddr.localhost(8123))?
+    std.sys.Net.bind(fd, listener)?
     // Keep the outbound ephemeral port separate from the loopback listener.
     let client = std.sys.Net.socket(.V4, .Datagram)?
     defer std.sys.Net.close(move client)?
     let enabled = upstream.port() != 0
-    if enabled {
-        std.sys.Net.set_nonblocking(client, true)?
+    let screen = Session.open()
+    defer screen.close()
+    let stats = Counters {}
+    let view = dashboard.State {}
+    let refresh: u64 = 0
+    if enabled { std.sys.Net.set_nonblocking(client, true)? }
+    if enabled || screen.active() {
         std.sys.Net.set_nonblocking(fd, true)?
     }
     let sample: Option<Sample> = .None
@@ -95,6 +141,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clo
     let next: u64 = 0
     let q = std.bytes.Bytes.new()
     while true {
+        if screen.active() {
+            let now = std.sys.Clock.now()
+            if now >= refresh {
+                let before = view.paused
+                screen.poll(mut view,3)
+                if view.quit { break }
+                if !view.paused || !before {
+                    let title = if view.paused { "BLOOD NTP    PAUSED / service running" } else { "BLOOD NTP    LIVE" }
+                    screen.draw(title,rows(cfg,stats,sample,now,next,view.page),"1 Overview   2 Clients   3 Stats   P Pause   Q Quit")
+                }
+                refresh = now + 100000000
+            }
+        }
+
         if enabled {
             let now = std.sys.Clock.now()
             if now >= next {
@@ -121,10 +181,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clo
         if receive(fd, mut q)? is .Some(peer) {
             let tick = std.sys.Clock.now()
             let wall = std.sys.Clock.wall().ns
+            // Account for malformed datagrams too, as go-ntpserver does.
+            stats.requests = stats.requests + 1
+            let .V4 { ip: source, .. } = peer.addr else { continue }
+            if screen.active() { record(mut stats,source.octets()) }
+            if rate > 0.0 {
+                let key: u64 = 0
+                for octet in source.octets() { key = key*256 + octet.to_u64() }
+                if !(clients.allow(key,tick) ?? false) { stats.drops = stats.drops + 1; continue }
+            }
             if valid(q) {
                 let p = serve(q, sample, ip, tick, wall, (std.sys.Clock.now()-tick).to_i64())
+                if cfg.stratum is .Some(level) {
+                    p[1] = level.to_u8()
+                    if level < 16 { p[0] = p[0] & 63 }
+                }
                 let _ = std.sys.Net.send_to(fd, peer.addr, p)?
-            }
+                stats.replies = stats.replies + 1
+            } else { stats.invalid = stats.invalid + 1 }
         } else {
             std.sys.Clock.sleep(std.time.Duration { ns: 2000000 })
         }
@@ -167,4 +241,19 @@ test "v3 origin and era rollover" {
         assert p[40+i] == 0
     }
     assert p[32] == 255 && p[35] == 255 && p[39] == 251
+}
+
+// Validate the resolved socket address after CLI, environment and TOML merging.
+// Only the port may vary. A wildcard must never expose the UDP responder.
+priv fn valid_listener(address: std.sys.SocketAddr) -> bool {
+    address.port() != 0 && address == std.sys.SocketAddr.localhost(address.port())
+}
+
+test "listener remains on loopback" {
+    assert valid_listener(std.sys.SocketAddr.localhost(8123))
+    assert !valid_listener(std.sys.SocketAddr.localhost(0))
+    for raw in ["0.0.0.0:8123","192.0.2.1:8123"] {
+        let .Some(address) = std.sys.SocketAddr.parse(raw) else { assert false; return }
+        assert !valid_listener(address)
+    }
 }

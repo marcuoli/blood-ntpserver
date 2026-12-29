@@ -1,0 +1,30 @@
+namespace ntp
+
+// Blood 0.0.26 terminal initialization also reads the environment already held by run.
+/// A session always owns cleanup, even if redirected streams disable drawing.
+linear struct Session { priv host: terminal.Host }
+
+fn Session.open() -> Session needs { std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    Session { host: terminal.Host.open_options(terminal.HostOptions { mouse: false, probes: false, kitty: false }) }
+}
+
+fn Session.active(s: Session) -> bool { s.host.is_tty() }
+
+fn Session.close(move s: Session) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let Session { host } = move s
+    let _ = terminal.Host.close(move host)
+}
+
+/// Poll with a short absolute deadline. Consume only single-key commands,
+/// never an escape sequence or a synthetic window-size report.
+fn Session.poll(mut s: Session, mut state: dashboard.State, pages: u64) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let bytes: [u8; 128] = [0; 128]
+    let count = s.host.read(std.perf.now_ns()+100000,mut bytes)
+    if count > 0 { dashboard.dispatch(mut state,bytes[0..count.to_u64()],s.host.last_read_was_report(),pages) }
+}
+
+fn Session.draw(mut s: Session, title: str, rows: [str], footer: str) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let size = s.host.size()
+    let body = dashboard.repaint(title,rows,footer,size.ws_col.to_u64(),size.ws_row.to_u64())
+    let _ = s.host.write(body)
+}
